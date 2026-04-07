@@ -25,7 +25,16 @@ const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 
 const PORT = process.env.PORT || 3001;
-const JWT_SECRET = process.env.JWT_SECRET || 'CHANGE_THIS_IN_PRODUCTION_USE_A_LONG_RANDOM_STRING';
+
+// JWT_SECRET MUST be set via environment variable — no insecure fallback
+if (!process.env.JWT_SECRET) {
+  console.error('FATAL: JWT_SECRET environment variable is not set. Exiting.');
+  process.exit(1);
+}
+const JWT_SECRET = process.env.JWT_SECRET;
+
+// Allowed origins for CORS — restrict to your app's domains
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').filter(Boolean);
 
 // ─── Database setup ─────────────────────────────────────────────────────────
 
@@ -63,11 +72,21 @@ const app = express();
 const server = http.createServer(app);
 
 app.use(helmet());
-app.use(cors());
+app.use(cors({
+  origin: ALLOWED_ORIGINS.length > 0
+    ? (origin, cb) => {
+        // Allow requests with no origin (mobile apps, curl) or matching origins
+        if (!origin || ALLOWED_ORIGINS.includes(origin)) cb(null, true);
+        else cb(new Error('CORS blocked'));
+      }
+    : undefined, // allow all only if ALLOWED_ORIGINS not configured (dev mode)
+}));
 app.use(express.json({ limit: '64kb' }));
 
-const limiter = rateLimit({ windowMs: 60_000, max: 100 });
-app.use(limiter);
+// Stricter rate limiting per endpoint
+const authLimiter = rateLimit({ windowMs: 15 * 60_000, max: 20, message: { error: 'Too many attempts, try again later' } });
+const generalLimiter = rateLimit({ windowMs: 60_000, max: 100 });
+app.use(generalLimiter);
 
 // ─── Auth middleware ─────────────────────────────────────────────────────────
 
@@ -83,16 +102,32 @@ function requireAuth(req, res, next) {
 }
 
 function makeToken(userId, username) {
-  return jwt.sign({ userId, username }, JWT_SECRET, { expiresIn: '30d' });
+  return jwt.sign({ userId, username }, JWT_SECRET, { expiresIn: '7d' });
+}
+
+/**
+ * Validate that a public key is valid base64-encoded 32-byte X25519 key.
+ */
+function isValidPublicKey(publicKey) {
+  if (typeof publicKey !== 'string') return false;
+  try {
+    const decoded = Buffer.from(publicKey, 'base64');
+    return decoded.length === 32 && Buffer.from(decoded).toString('base64') === publicKey;
+  } catch {
+    return false;
+  }
 }
 
 // ─── Auth routes ─────────────────────────────────────────────────────────────
 
-app.post('/auth/register', (req, res) => {
+app.post('/auth/register', authLimiter, (req, res) => {
   const { username, publicKey } = req.body;
   if (!username || !publicKey) return res.status(400).json({ error: 'Missing fields' });
   if (!/^[a-zA-Z0-9_]{3,32}$/.test(username)) {
     return res.status(400).json({ error: 'Username: 3-32 chars, letters/numbers/underscore only' });
+  }
+  if (!isValidPublicKey(publicKey)) {
+    return res.status(400).json({ error: 'Invalid public key: must be base64-encoded 32-byte X25519 key' });
   }
 
   const existing = db.prepare('SELECT id FROM users WHERE username = ?').get(username);
@@ -105,10 +140,14 @@ app.post('/auth/register', (req, res) => {
   res.json({ userId, token: makeToken(userId, username) });
 });
 
-app.post('/auth/login', (req, res) => {
+app.post('/auth/login', authLimiter, (req, res) => {
   const { username, publicKey } = req.body;
   const user = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
   if (!user) return res.status(404).json({ error: 'User not found' });
+
+  if (!isValidPublicKey(publicKey)) {
+    return res.status(400).json({ error: 'Invalid public key' });
+  }
 
   // Update public key in case user reinstalled the app
   db.prepare('UPDATE users SET public_key = ? WHERE id = ?').run(publicKey, user.id);
@@ -131,12 +170,32 @@ app.get('/users/find', requireAuth, (req, res) => {
 // ─── Socket.IO ───────────────────────────────────────────────────────────────
 
 const io = new Server(server, {
-  cors: { origin: '*' },
+  cors: ALLOWED_ORIGINS.length > 0
+    ? { origin: ALLOWED_ORIGINS }
+    : { origin: true }, // permissive only when ALLOWED_ORIGINS not configured (dev)
   pingTimeout: 60000,
+  maxHttpBufferSize: 64 * 1024, // 64KB max message size
 });
 
 // Map userId -> socket.id for online routing
 const onlineUsers = new Map();
+
+// Per-socket message rate limiter: max 30 messages per 10 seconds
+const socketRateLimits = new Map();
+function checkSocketRate(socketId) {
+  const now = Date.now();
+  const window = 10_000; // 10 seconds
+  const maxMessages = 30;
+  let record = socketRateLimits.get(socketId);
+  if (!record) {
+    record = { timestamps: [] };
+    socketRateLimits.set(socketId, record);
+  }
+  record.timestamps = record.timestamps.filter(t => now - t < window);
+  if (record.timestamps.length >= maxMessages) return false;
+  record.timestamps.push(now);
+  return true;
+}
 
 io.use((socket, next) => {
   const { userId, token } = socket.handshake.auth;
@@ -174,8 +233,20 @@ io.on('connection', (socket) => {
   }
 
   socket.on('send_message', (data) => {
+    // Rate limit: prevent message flooding
+    if (!checkSocketRate(socket.id)) {
+      socket.emit('error_message', { error: 'Rate limit exceeded \u2014 slow down' });
+      return;
+    }
+
     const { toUserId, ciphertext, nonce, ephemeralPublicKey, localId } = data;
     if (!toUserId || !ciphertext || !nonce || !ephemeralPublicKey) return;
+
+    // Validate payload sizes (prevent oversized messages)
+    if (typeof ciphertext !== 'string' || ciphertext.length > 50000) return;
+    if (typeof nonce !== 'string' || nonce.length > 64) return;
+    if (typeof ephemeralPublicKey !== 'string' || ephemeralPublicKey.length > 64) return;
+    if (typeof toUserId !== 'string' || toUserId.length > 64) return;
 
     // Verify recipient exists
     const recipient = db.prepare('SELECT id FROM users WHERE id = ?').get(toUserId);
@@ -212,6 +283,7 @@ io.on('connection', (socket) => {
 
   socket.on('disconnect', () => {
     onlineUsers.delete(socket.userId);
+    socketRateLimits.delete(socket.id);
     console.log(`[-] ${socket.userId} disconnected`);
   });
 });
